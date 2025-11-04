@@ -1,17 +1,28 @@
 local Constants = require("src.constants")
 
 local Cards = {}
+local nextId = 1
 
 --- 创建一张牌
 ---@param suit string
 ---@param rank string
 ---@return table
 function Cards.newCard(suit, rank)
-    return {
+    local card = {
+        id = nextId,
         suit = suit,
         rank = rank,
         value = Constants.RANK_VALUE[rank]
     }
+    nextId = nextId + 1
+    return card
+end
+
+--- 克隆一张牌（保留点数花色，赋予新 ID）
+---@param source table
+---@return table
+function Cards.cloneCard(source)
+    return Cards.newCard(source.suit, source.rank)
 end
 
 --- 判断是否为红色花色（方块或红桃，外加大王）
@@ -92,4 +103,3 @@ function Cards.countBySuit(cards)
 end
 
 return Cards
-

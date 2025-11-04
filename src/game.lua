@@ -4,94 +4,13 @@ local Deck = require("src.deck")
 local Player = require("src.player")
 local Cards = require("src.cards")
 local PatternChecker = require("src.pattern_checker")
+local PatternHelper = require("src.pattern_helper")
 local EventBus = require("src.event_bus")
 
 local Roles = require("src.roles")
 
 local Game = {}
 Game.__index = Game
-
-local function findStraightIndexes(hand, minLength)
-    minLength = minLength or 5
-    local indexes = {}
-    local lastValue = nil
-    local lastIndex = nil
-    local currentRun = {}
-    for idx, card in ipairs(hand) do
-        if card.rank == "SJ" or card.rank == "LJ" or card.rank == "2" then
-            -- 顺子不允许高位牌
-            lastValue = nil
-            currentRun = {}
-        else
-            if lastValue and card.value == lastValue then
-                -- 重复点数终止
-                currentRun = {idx}
-                lastIndex = idx
-                lastValue = card.value
-            elseif lastValue and card.value == lastValue + 1 then
-                table.insert(currentRun, idx)
-                lastValue = card.value
-                lastIndex = idx
-            else
-                currentRun = {idx}
-                lastValue = card.value
-                lastIndex = idx
-            end
-        end
-        if #currentRun >= minLength then
-            indexes = {}
-            for i = #currentRun - minLength + 1, #currentRun do
-                table.insert(indexes, currentRun[i])
-            end
-            return indexes
-        end
-    end
-    return nil
-end
-
-local function findDoubleSequence(hand, minPairs)
-    minPairs = minPairs or 3
-    local pairs = {}
-    local i = 1
-    while i <= #hand - 1 do
-        local a = hand[i]
-        local b = hand[i + 1]
-        if a.rank == b.rank and a.rank ~= "SJ" and a.rank ~= "LJ" and a.rank ~= "2" then
-            table.insert(pairs, {index1 = i, index2 = i + 1, value = a.value})
-            i = i + 2
-        else
-            i = i + 1
-        end
-    end
-    if #pairs < minPairs then
-        return nil
-    end
-
-    table.sort(pairs, function(left, right)
-        return left.value < right.value
-    end)
-
-    local run = {}
-    local lastValue = nil
-    for _, pair in ipairs(pairs) do
-        if lastValue and pair.value == lastValue + 1 then
-            table.insert(run, pair)
-            lastValue = pair.value
-        else
-            run = {pair}
-            lastValue = pair.value
-        end
-        if #run >= minPairs then
-            local indexes = {}
-            for _, info in ipairs(run) do
-                table.insert(indexes, info.index1)
-                table.insert(indexes, info.index2)
-            end
-            return indexes
-        end
-    end
-    return nil
-end
 
 local function defaultOutput() end
 
@@ -107,6 +26,7 @@ function Game.new(options)
     for i = 1, self.playerCount do
         table.insert(self.players, Player.new(i))
     end
+    self.humanIndex = options.humanIndex or 1
     self.eventBus = EventBus.new()
     self.phase = Constants.PHASE.INIT
     self.currentPlayerIndex = 1
@@ -123,6 +43,7 @@ function Game.new(options)
     self.turnNumber = 0
     self.globalTurn = 0
     self.skillLog = {}
+    self.initialRoleOrder = options.roles
     self:reset()
     return self
 end
@@ -157,6 +78,20 @@ function Game:getNextPlayerIndexRaw(index)
         nextIndex = 1
     end
     return nextIndex
+end
+
+function Game:getIndexesByCardIds(player, cardIds)
+    local indexes = {}
+    for _, cardId in ipairs(cardIds) do
+        for idx, card in ipairs(player.hand) do
+            if card.id == cardId then
+                table.insert(indexes, idx)
+                break
+            end
+        end
+    end
+    table.sort(indexes)
+    return indexes
 end
 
 function Game:reset()
@@ -202,7 +137,19 @@ end
 function Game:startRound()
     self:reset()
     self.phase = Constants.PHASE.DEAL
-    self:assignRoles(self.roles:roll(self.playerCount))
+    local roleIds
+    if self.initialRoleOrder and #self.initialRoleOrder > 0 then
+        roleIds = Utils.shallowCopy(self.initialRoleOrder)
+        if #roleIds < self.playerCount then
+            local fallback = self.roles:roll(self.playerCount)
+            for i = #roleIds + 1, self.playerCount do
+                roleIds[i] = fallback[i]
+            end
+        end
+    else
+        roleIds = self.roles:roll(self.playerCount)
+    end
+    self:assignRoles(roleIds)
     self.eventBus:emit("onDealStart", {game = self})
     self:log("开始发牌阶段")
 end
@@ -347,21 +294,21 @@ function Game:autoStep()
     return "游戏尚未开始"
 end
 
-function Game:triggerSkill(slot)
+function Game:triggerSkill(slot, args)
     local player = self.players[self.currentPlayerIndex]
     if not player.role or not player.role.actives then
-        return "该角色没有主动技能"
+        return false, "该角色没有主动技能"
     end
     local skill = player.role.actives[slot]
     if not skill then
-        return "无效的技能键位"
+        return false, "无效的技能键位"
     end
     local currentCd = player.cooldowns[skill.id] or 0
     if currentCd > 0 then
-        return string.format("技能冷却中，剩余 %d 回合", currentCd)
+        return false, string.format("技能冷却中，剩余 %d 回合", currentCd)
     end
     if not skill.action then
-        return "技能尚未实现"
+        return false, "技能尚未实现"
     end
 
     local extraCooldown = 0
@@ -380,7 +327,7 @@ function Game:triggerSkill(slot)
     }
 
     self.eventBus:emit("onSkillBefore", context)
-    local ok, message = skill.action(self, player)
+    local ok, message = skill.action(self, player, args or {})
     context.success = ok
     context.message = message or ""
     if ok then
@@ -390,7 +337,7 @@ function Game:triggerSkill(slot)
         if extraCooldown > 0 then
             text = text .. string.format("（冷却延长 %d）", extraCooldown)
         end
-        return text
+        return true, text
     else
         player:setCooldown(skill.id, (skill.onFailCooldown or skill.cooldown) + extraCooldown)
         self.eventBus:emit("onSkillFail", context)
@@ -398,7 +345,7 @@ function Game:triggerSkill(slot)
         if extraCooldown > 0 then
             text = text .. string.format("（冷却延长 %d）", extraCooldown)
         end
-        return text
+        return false, text
     end
 end
 
@@ -415,19 +362,37 @@ function Game:autoPlay()
         action = player.role.autoplay(self, player, self.currentPattern)
     end
 
-    local message
+    local messages = {}
+    local acted = false
     if action and action.type == "skill" then
-        message = self:triggerSkill(action.slot)
+        local skill = player.role.actives and player.role.actives[action.slot]
+        local ok, info = self:triggerSkill(action.slot, action.args)
+        if info then
+            table.insert(messages, info)
+        end
+        if ok and (not skill or skill.occupyAction ~= false) then
+            acted = true
+        end
     elseif action and action.type == "play" then
-        message = self:playCards(player, action.indexes)
+        local info = self:playCards(player, action.indexes)
+        if info then
+            table.insert(messages, info)
+        end
+        acted = true
     end
 
-    if not message then
-        message = self:defaultAutoPlay(player)
+    if not acted then
+        local info = self:defaultAutoPlay(player)
+        if info then
+            table.insert(messages, info)
+        end
     end
 
     self.eventBus:emit("onTurnEnd", {game = self, player = player})
-    return message
+    if #messages == 0 then
+        return nil
+    end
+    return table.concat(messages, " | ")
 end
 
 function Game:defaultAutoPlay(player)
@@ -482,99 +447,56 @@ function Game:applyForcedFollowPenalty(player, state)
 end
 
 function Game:decideBasicPlay(player)
+    local entries = PatternHelper.generateSorted(player.hand)
+    if #entries == 0 then
+        return nil
+    end
+
     local forcedPattern = player.states.forcePattern
-    if forcedPattern then
-        if forcedPattern.allowed and forcedPattern.allowed[Constants.PATTERN_TYPE.STRAIGHT] then
-            local straight = findStraightIndexes(player.hand, 5)
-            if straight then
-                return straight
+    if forcedPattern and forcedPattern.allowed then
+        local filtered = {}
+        for _, entry in ipairs(entries) do
+            if forcedPattern.allowed[entry.pattern.type] then
+                table.insert(filtered, entry)
             end
         end
-        if forcedPattern.allowed and forcedPattern.allowed[Constants.PATTERN_TYPE.DOUBLE_SEQUENCE] then
-            local doubles = findDoubleSequence(player.hand, 3)
-            if doubles then
-                return doubles
-            end
+        entries = filtered
+        if #entries == 0 then
+            return nil
         end
-        -- 无法满足则后续逻辑会触发强制过牌
     end
 
     local forcedFollow = player.states.forceFollow
     if forcedFollow then
-        local targetPattern = forcedFollow.pattern
-        local targetType = forcedFollow.type
-        if targetType == Constants.PATTERN_TYPE.SINGLE then
-            for index, card in ipairs(player.hand) do
-                local candidate = PatternChecker.identify({card})
-                if PatternChecker.canBeat(targetPattern, candidate) then
-                    return {index}
-                end
+        local filtered = {}
+        for _, entry in ipairs(entries) do
+            if entry.pattern.type == forcedFollow.type
+                and entry.pattern.length == forcedFollow.length
+                and PatternChecker.canBeat(forcedFollow.pattern, entry.pattern) then
+                table.insert(filtered, entry)
             end
-            return nil
-        elseif targetType == Constants.PATTERN_TYPE.PAIR then
-            local counter = Cards.countByRank(player.hand)
-            for index, card in ipairs(player.hand) do
-                if counter[card.rank] and counter[card.rank] >= 2 then
-                    local secondIndex
-                    for j = index + 1, #player.hand do
-                        if player.hand[j].rank == card.rank then
-                            secondIndex = j
-                            break
-                        end
-                    end
-                    if secondIndex then
-                        local candidate = PatternChecker.identify({player.hand[index], player.hand[secondIndex]})
-                        if PatternChecker.canBeat(targetPattern, candidate) then
-                            return {index, secondIndex}
-                        end
-                    end
-                end
-            end
+        end
+        entries = filtered
+        if #entries == 0 then
             return nil
         end
     end
 
     if not self.currentPattern then
-        local _, index = player:getLowestCard()
-        if index then
-            return {index}
-        end
-        return nil
+        table.sort(entries, PatternHelper.compareEntries)
+        local best = entries[1]
+        return best and best.indexes or nil
     end
 
-    local patternType = self.currentPattern.type
-    if patternType == Constants.PATTERN_TYPE.SINGLE then
-        for index, card in ipairs(player.hand) do
-            local candidate = PatternChecker.identify({card})
-            if PatternChecker.canBeat(self.currentPattern, candidate) then
-                return {index}
-            end
+    local candidates = {}
+    for _, entry in ipairs(entries) do
+        if PatternChecker.canBeat(self.currentPattern, entry.pattern) then
+            table.insert(candidates, entry)
         end
-        return nil
-    elseif patternType == Constants.PATTERN_TYPE.PAIR then
-        local counter = Cards.countByRank(player.hand)
-        for index, card in ipairs(player.hand) do
-            if counter[card.rank] and counter[card.rank] >= 2 then
-                local secondIndex
-                for j = index + 1, #player.hand do
-                    if player.hand[j].rank == card.rank then
-                        secondIndex = j
-                        break
-                    end
-                end
-                if secondIndex then
-                    local candidate = PatternChecker.identify({player.hand[index], player.hand[secondIndex]})
-                    if PatternChecker.canBeat(self.currentPattern, candidate) then
-                        return {index, secondIndex}
-                    end
-                end
-            end
-        end
-        return nil
-    else
-        -- 对于更复杂的牌型暂时选择过牌
-        return nil
     end
+    table.sort(candidates, PatternHelper.compareEntries)
+    local best = candidates[1]
+    return best and best.indexes or nil
 end
 
 function Game:pass(player, options)

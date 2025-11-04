@@ -1,10 +1,11 @@
 local Cards = require("src.cards")
+local Cards = require("src.cards")
 local Constants = require("src.constants")
 local Utils = require("src.utils")
 
 local Roles = {
     registry = {},
-    defaultRotation = {"god_thief", "card_master", "time_weaver"}
+    defaultRotation = {"god_thief", "card_master", "time_weaver", "artisan"}
 }
 
 local function register(role)
@@ -24,6 +25,41 @@ function Roles:roll(count)
     local picked = {}
     for i = 1, count do
         picked[i] = self.defaultRotation[((i - 1) % #self.defaultRotation) + 1]
+    end
+    return picked
+end
+
+local function listMissingCards(player)
+    local owned = {}
+    for _, card in ipairs(player.hand) do
+        local key = (card.suit or "") .. card.rank
+        owned[key] = true
+    end
+    local missing = {}
+    for _, rank in ipairs(Constants.RANKS) do
+        if rank == "SJ" or rank == "LJ" then
+            local key = rank .. rank
+            if not owned[key] then
+                table.insert(missing, {suit = rank, rank = rank, value = Constants.RANK_VALUE[rank]})
+            end
+        else
+            for _, suit in ipairs(Constants.SUITS) do
+                local key = suit .. rank
+                if not owned[key] then
+                    table.insert(missing, {suit = suit, rank = rank, value = Constants.RANK_VALUE[rank]})
+                end
+            end
+        end
+    end
+    return missing
+end
+
+local function takeRandomUnique(source, count)
+    local pool = Utils.deepCopy(source)
+    local picked = {}
+    while #picked < count and #pool > 0 do
+        local index = math.random(#pool)
+        table.insert(picked, table.remove(pool, index))
     end
     return picked
 end
@@ -66,31 +102,56 @@ register({
             id = "steal_sky",
             name = "偷天",
             cooldown = 7,
-            description = "偷取一名对手指定点数牌，我们自动选择对手最高点数的普通牌。",
-            action = function(game, player)
-                local candidates = {}
-                for _, opponent in ipairs(game.players) do
-                    if opponent ~= player and #opponent.hand > 0 then
-                        table.insert(candidates, opponent)
+            occupyAction = false,
+            inputs = {
+                {type = "target", label = "选择要偷取的目标"},
+                {type = "rank", label = "选择要偷取的点数"}
+            },
+            description = "偷取一名对手的指定点数牌（不可偷大小王）；若未指定点数则默认偷取最高点数的普通牌。",
+            action = function(game, player, args)
+                args = args or {}
+                local target
+                if args.targetIndex then
+                    target = game.players[args.targetIndex]
+                    if target == player then
+                        target = nil
                     end
                 end
-                if #candidates == 0 then
+                if not target then
+                    for _, opponent in ipairs(game.players) do
+                        if opponent ~= player and #opponent.hand > 0 then
+                            target = opponent
+                            break
+                        end
+                    end
+                end
+                if not target or #target.hand == 0 then
                     return false, "没有可偷取的对手"
                 end
-                local target = candidates[math.random(#candidates)]
+
+                local desiredRank = args.rank
+                if desiredRank == "SJ" or desiredRank == "LJ" then
+                    return false, "无法偷取大小王"
+                end
+
                 local cardList = {}
                 for index, card in ipairs(target.hand) do
                     if card.rank ~= "SJ" and card.rank ~= "LJ" then
-                        table.insert(cardList, {index = index, card = card})
+                        if not desiredRank or card.rank == desiredRank then
+                            table.insert(cardList, {index = index, card = card})
+                        end
                     end
                 end
                 if #cardList == 0 then
+                    if desiredRank then
+                        return false, target.name .. " 没有该点数的可偷牌"
+                    end
                     return false, target.name .. " 仅剩大小王"
                 end
                 table.sort(cardList, function(a, b)
                     return a.card.value > b.card.value
                 end)
-                local chosen = table.remove(cardList, 1)
+                local chosen = cardList[1]
                 local stolen = table.remove(target.hand, chosen.index)
                 player:addCard(stolen)
                 game.eventBus:emit("onCardStolen", {
@@ -107,28 +168,56 @@ register({
             id = "swap_day",
             name = "换日",
             cooldown = 10,
-            description = "交出一张指定牌，换取对手手中比它更大的最接近牌。",
-            action = function(game, player)
+            occupyAction = false,
+            inputs = {
+                {type = "card", label = "选择要交出的手牌", count = 1},
+                {type = "target", label = "选择交换目标"}
+            },
+            description = "交出一张指定牌，换取目标手中比它更大的最接近牌（若不存在则交换失败）。",
+            action = function(game, player, args)
+                args = args or {}
                 if #player.hand == 0 then
                     return false, "没有可交换的手牌"
                 end
-                local giveIndex, giveCard
-                for index, card in ipairs(player.hand) do
-                    if card.rank ~= "SJ" and card.rank ~= "LJ" then
-                        giveIndex = index
-                        giveCard = card
-                        break
+                local giveIndexes = {}
+                if args.cardIds then
+                    giveIndexes = game:getIndexesByCardIds(player, args.cardIds)
+                elseif args.cardId then
+                    giveIndexes = game:getIndexesByCardIds(player, {args.cardId})
+                end
+                local giveIndex = giveIndexes[1]
+                if not giveIndex then
+                    for index, card in ipairs(player.hand) do
+                        if card.rank ~= "SJ" and card.rank ~= "LJ" then
+                            giveIndex = index
+                            break
+                        end
                     end
                 end
-                if not giveCard then
+                if not giveIndex then
                     return false, "只剩大小王无法交换"
                 end
 
-                table.remove(player.hand, giveIndex)
+                local removed = player:popCards({giveIndex})
+                local giveCard = removed[1]
 
+                local target
+                if args.targetIndex then
+                    target = game.players[args.targetIndex]
+                    if target == player then
+                        target = nil
+                    end
+                end
                 local bestTarget, bestIndex, bestCard, bestGap
                 for _, opponent in ipairs(game.players) do
-                    if opponent ~= player then
+                    local consider = opponent
+                    if args.targetIndex then
+                        consider = target
+                    end
+                    if consider and consider ~= player then
+                        opponent = consider
+                    end
+                    if opponent and opponent ~= player then
                         for index, card in ipairs(opponent.hand) do
                             if card.value > giveCard.value then
                                 local gap = card.value - giveCard.value
@@ -140,12 +229,14 @@ register({
                                 end
                             end
                         end
+                        if args.targetIndex then
+                            break
+                        end
                     end
                 end
 
                 if not bestTarget or not bestCard then
-                    table.insert(player.hand, giveIndex, giveCard)
-                    Cards.sortHand(player.hand)
+                    player:addCard(giveCard)
                     return false, "未找到更大的牌可交换"
                 end
 
@@ -199,13 +290,18 @@ register({
             id = "wind_ride",
             name = "风驰",
             cooldown = 5,
+            occupyAction = false,
+            inputs = {
+                {type = "target", label = "选择被限制的目标"}
+            },
             description = "指定下一位玩家只能打出顺子或连对，否则被迫过牌并由我方续行。",
-            action = function(game, player)
+            action = function(game, player, args)
+                args = args or {}
                 if player.states.windLock then
                     return false, "本回合已使用过风驰"
                 end
                 local currentIndex = findPlayerIndex(game, player)
-                local targetIndex = game:getNextPlayerIndex(currentIndex, {ignoreVisited = true})
+                local targetIndex = args.targetIndex or game:getNextPlayerIndex(currentIndex, {ignoreVisited = true})
                 local target = game.players[targetIndex]
                 if not target or target == player then
                     return false, "没有可指定的目标"
@@ -226,6 +322,7 @@ register({
             id = "sky_net",
             name = "天罗",
             cooldown = 8,
+            occupyAction = false,
             description = "下次自己出牌后强迫下一位玩家跟牌，否则弃牌。",
             action = function(game, player)
                 player.states.netPending = {
@@ -314,6 +411,7 @@ register({
             id = "reverse_time",
             name = "逆转",
             cooldown = 6,
+            occupyAction = false,
             description = "将当前行动顺序逆转，持续至回合结束。",
             action = function(game, player)
                 game.turnDirection = -game.turnDirection
@@ -324,10 +422,15 @@ register({
             id = "time_rift",
             name = "时间裂隙",
             cooldown = 9,
+            occupyAction = false,
+            inputs = {
+                {type = "target", label = "选择封锁目标"}
+            },
             description = "指定一名玩家，使其下一个主动技能冷却延长 2 回合，若两次回合未触发则弃牌。",
-            action = function(game, player)
+            action = function(game, player, args)
+                args = args or {}
                 local currentIndex = findPlayerIndex(game, player)
-                local targetIndex = game:getNextPlayerIndex(currentIndex, {ignoreVisited = true})
+                local targetIndex = args.targetIndex or game:getNextPlayerIndex(currentIndex, {ignoreVisited = true})
                 local target = game.players[targetIndex]
                 if not target or target == player then
                     return false, "没有可指定的目标"
@@ -342,5 +445,134 @@ register({
     }
 })
 
-return Roles
+-- 工匠角色定义 -------------------------------------------------------
+register({
+    id = "artisan",
+    name = "工匠",
+    description = "善于锻造牌面的造物型角色，可通过制造补足手牌组合。",
+    passives = {
+        {
+            event = "onDealEnd",
+            handler = function(game, player, payload)
+                local missing = listMissingCards(player)
+                if #missing == 0 then
+                    return
+                end
+                local offers = takeRandomUnique(missing, math.min(3, #missing))
+                if #offers == 0 then
+                    return
+                end
+                table.sort(offers, function(a, b)
+                    return a.value > b.value
+                end)
+                local gained = {}
+                for i = 1, math.min(2, #offers) do
+                    local info = offers[i]
+                    local card = Cards.newCard(info.suit, info.rank)
+                    table.insert(gained, card)
+                    player:addCard(card)
+                end
+                if #gained > 0 then
+                    game:log(player.name .. " 的锻造被动获得 " .. Cards.collectionLabel(gained))
+                end
+            end
+        }
+    },
+    actives = {
+        {
+            id = "artisan_clone",
+            name = "拷贝",
+            cooldown = 7,
+            occupyAction = false,
+            inputs = {
+                {type = "card", label = "选择要复制的手牌", count = 1}
+            },
+            description = "复制一张现有手牌，获得完全相同的牌。",
+            action = function(game, player, args)
+                args = args or {}
+                if #player.hand == 0 then
+                    return false, "没有可复制的手牌"
+                end
+                local selectedIndexes = {}
+                if args.cardIds then
+                    selectedIndexes = game:getIndexesByCardIds(player, args.cardIds)
+                elseif args.cardId then
+                    selectedIndexes = game:getIndexesByCardIds(player, {args.cardId})
+                end
+                local targetIndex = selectedIndexes[1] or #player.hand
+                local target = player.hand[targetIndex]
+                if not target then
+                    return false, "请选择要复制的手牌"
+                end
+                local card = Cards.newCard(target.suit, target.rank)
+                player:addCard(card)
+                return true, "复制得到 " .. Cards.toLabel(card)
+            end
+        },
+        {
+            id = "artisan_forge",
+            name = "打造",
+            cooldown = 7,
+            occupyAction = false,
+            inputs = {
+                {type = "rank_missing", label = "选择缺失的点数"},
+                {type = "suit", label = "选择花色"}
+            },
+            description = "打造一张当前缺失点数的牌，可指定花色。",
+            action = function(game, player, args)
+                args = args or {}
+                local ownedRanks = {}
+                for _, card in ipairs(player.hand) do
+                    ownedRanks[card.rank] = true
+                end
+                local missingRanks = {}
+                for _, rank in ipairs(Constants.RANKS) do
+                    if rank ~= "SJ" and rank ~= "LJ" and not ownedRanks[rank] then
+                        table.insert(missingRanks, rank)
+                    end
+                end
+                if #missingRanks == 0 then
+                    return false, "所有点数都已拥有，无法打造新牌"
+                end
+                local rank = args.rank
+                if rank then
+                    local valid = false
+                    for _, r in ipairs(missingRanks) do
+                        if r == rank then
+                            valid = true
+                            break
+                        end
+                    end
+                    if not valid then
+                        return false, "所选点数不在缺失列表中"
+                    end
+                else
+                    table.sort(missingRanks, function(a, b)
+                        return Constants.RANK_VALUE[a] > Constants.RANK_VALUE[b]
+                    end)
+                    rank = missingRanks[1]
+                end
+                local suit = args.suit
+                if suit then
+                    local validSuit = false
+                    for _, s in ipairs(Constants.SUITS) do
+                        if s == suit then
+                            validSuit = true
+                            break
+                        end
+                    end
+                    if not validSuit then
+                        return false, "花色选择无效"
+                    end
+                else
+                    suit = Constants.SUITS[math.random(#Constants.SUITS)]
+                end
+                local card = Cards.newCard(suit, rank)
+                player:addCard(card)
+                return true, "打造出 " .. Cards.toLabel(card)
+            end
+        }
+    }
+})
 
+return Roles
